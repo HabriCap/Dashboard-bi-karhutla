@@ -5,11 +5,13 @@ import pandas as pd
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
-DATA_DIR = ROOT_DIR / "streamlit_data"
+DATA_DIR = ROOT_DIR / "data" / "processed"
+RAW_SOURCE_PATH = ROOT_DIR / "data" / "raw" / "clean_hotspots_gambut.parquet"
+LEGACY_SOURCE_PATH = Path.home() / "Downloads" / "clean_hotspots_gambut.parquet"
 SOURCE_PATH = (
     Path(sys.argv[1])
     if len(sys.argv) > 1
-    else Path.home() / "Downloads" / "clean_hotspots_gambut.parquet"
+    else RAW_SOURCE_PATH if RAW_SOURCE_PATH.is_file() else LEGACY_SOURCE_PATH
 )
 
 PROVINCE_NAMES = {

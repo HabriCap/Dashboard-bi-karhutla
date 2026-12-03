@@ -1,4 +1,4 @@
-import os
+from pathlib import Path
 import pandas as pd
 import numpy as np
 import streamlit as st
@@ -47,18 +47,18 @@ st.markdown("""
 # ==============================================================================
 # LOAD DATA MART (CACHED UNTUK PERFORMA CEPAT)
 # ==============================================================================
-DATA_DIR = "streamlit_data"
+DATA_DIR = Path(__file__).resolve().parents[1] / "data" / "processed"
 
 @st.cache_data
 def load_all_data():
-    prov = pd.read_parquet(os.path.join(DATA_DIR, "mart_provinsi_bulanan.parquet"))
-    gambut = pd.read_parquet(os.path.join(DATA_DIR, "mart_gambut_bulanan.parquet"))
-    top_khg = pd.read_parquet(os.path.join(DATA_DIR, "mart_top_khg.parquet"))
-    peta = pd.read_parquet(os.path.join(DATA_DIR, "mart_peta_hotspot_sample.parquet"))
-    frp_sample = pd.read_parquet(os.path.join(DATA_DIR, "mart_frp_sample.parquet"))
-    ispu = pd.read_parquet(os.path.join(DATA_DIR, "mart_ispu_kesehatan.parquet"))
-    pred = pd.read_parquet(os.path.join(DATA_DIR, "mart_prediksi_karhutla.parquet"))
-    fi = pd.read_parquet(os.path.join(DATA_DIR, "mart_feature_importance.parquet"))
+    prov = pd.read_parquet(DATA_DIR / "mart_provinsi_bulanan.parquet")
+    gambut = pd.read_parquet(DATA_DIR / "mart_gambut_bulanan.parquet")
+    top_khg = pd.read_parquet(DATA_DIR / "mart_top_khg.parquet")
+    peta = pd.read_parquet(DATA_DIR / "mart_peta_hotspot_sample.parquet")
+    frp_sample = pd.read_parquet(DATA_DIR / "mart_frp_sample.parquet")
+    ispu = pd.read_parquet(DATA_DIR / "mart_ispu_kesehatan.parquet")
+    pred = pd.read_parquet(DATA_DIR / "mart_prediksi_karhutla.parquet")
+    fi = pd.read_parquet(DATA_DIR / "mart_feature_importance.parquet")
     
     prov["periode"] = pd.to_datetime(prov["tahun"].astype(str) + "-" + prov["bulan"].astype(str).str.zfill(2) + "-01")
     gambut["periode"] = pd.to_datetime(gambut["tahun"].astype(str) + "-" + gambut["bulan"].astype(str).str.zfill(2) + "-01")
@@ -129,7 +129,7 @@ def build_historical_projection(prediction_data, target_year):
 try:
     df_prov, df_gambut, df_top_khg, df_peta, df_frp_sample, df_ispu, df_pred, df_fi = load_all_data()
 except Exception as e:
-    st.error(f"Gagal memuat data dari folder '{DATA_DIR}/'. Pastikan semua file .parquet sudah di-push ke GitHub. Detail: {e}")
+    st.error(f"Gagal memuat data dari folder '{DATA_DIR}'. Pastikan semua file .parquet sudah tersedia. Detail: {e}")
     st.stop()
 
 prediction_year = 2027
