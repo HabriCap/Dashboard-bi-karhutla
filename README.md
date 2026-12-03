@@ -22,6 +22,10 @@ Dari direktori root proyek:
 python -m streamlit run dashboard\app.py
 ```
 
+`app.py` di direktori root juga meneruskan eksekusi ke dashboard. Gunakan
+`app.py` sebagai entrypoint deploy lama, atau `dashboard/app.py` jika
+entrypoint pada layanan deploy sudah diperbarui.
+
 Dashboard membaca delapan berkas Parquet dari `data/processed/`. Skrip ETL
 `etl/build_tab2_marts.py` membentuk mart Tab 2 dari data hotspot bersih dan
 mart iklim yang tersedia. Letakkan `clean_hotspots_gambut.parquet` di
