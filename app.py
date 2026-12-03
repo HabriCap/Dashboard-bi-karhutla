@@ -70,11 +70,72 @@ def show_visual_guide(title, terms):
         st.table(pd.DataFrame(terms, columns=["Istilah / elemen", "Penjelasan"]))
 
 
+def build_historical_projection(prediction_data, target_year):
+    history = prediction_data.copy()
+    history["tanggal"] = pd.to_datetime(history["tanggal"], errors="coerce")
+    history = history[history["tanggal"].dt.year < target_year].copy()
+    if history.empty:
+        raise ValueError(
+            f"Tidak ada data prediksi historis sebelum tahun {target_year}."
+        )
+
+    history["bulan"] = history["tanggal"].dt.month
+    history["hari"] = history["tanggal"].dt.day
+    baseline_columns = [
+        "hotspots_snpp",
+        "oni_anom",
+        "dmi_value",
+        "curah_hujan",
+        "probabilitas_karhutla",
+        "suhu_maks",
+    ]
+    daily_baseline = history.groupby(
+        ["provinsi_id", "bulan", "hari"], as_index=False
+    )[baseline_columns].mean()
+
+    target_dates = pd.DataFrame({
+        "tanggal": pd.date_range(
+            f"{target_year}-01-01", f"{target_year}-12-31", freq="D"
+        )
+    })
+    target_dates["bulan"] = target_dates["tanggal"].dt.month
+    target_dates["hari"] = target_dates["tanggal"].dt.day
+    provinces = pd.DataFrame({
+        "provinsi_id": sorted(history["provinsi_id"].dropna().unique())
+    })
+    provinces["_key"] = 1
+    target_dates["_key"] = 1
+    projection = (
+        provinces.merge(target_dates, on="_key")
+        .drop(columns="_key")
+        .merge(
+            daily_baseline,
+            on=["provinsi_id", "bulan", "hari"],
+            how="left",
+        )
+    )
+    if projection["probabilitas_karhutla"].isna().any():
+        raise ValueError(
+            f"Data historis tidak lengkap untuk membentuk proyeksi {target_year}."
+        )
+    projection["status_prediksi"] = np.where(
+        projection["probabilitas_karhutla"] >= 0.50,
+        "Rawan Tinggi",
+        "Normal",
+    )
+    return projection, sorted(history["tanggal"].dt.year.unique())
+
+
 try:
     df_prov, df_gambut, df_top_khg, df_peta, df_frp_sample, df_ispu, df_pred, df_fi = load_all_data()
 except Exception as e:
     st.error(f"Gagal memuat data dari folder '{DATA_DIR}/'. Pastikan semua file .parquet sudah di-push ke GitHub. Detail: {e}")
     st.stop()
+
+prediction_year = 2027
+df_pred_projection, prediction_history_years = build_historical_projection(
+    df_pred, prediction_year
+)
 
 # ==============================================================================
 # SIDEBAR FILTER GLOBAL
@@ -112,11 +173,12 @@ df_prov_filt = df_prov[mask_prov].copy()
 st.title("Dashboard Karhutla: Hotspot, Gambut, Kualitas Udara, dan Risiko")
 st.caption("Atur rentang tahun, provinsi, dan fase ENSO melalui filter di sebelah kiri untuk menyesuaikan analisis.")
 
-tab1, tab2, tab3, tab4 = st.tabs([
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "1. Hotspot & Iklim",
     "2. Hotspot di Lahan Gambut",
     "3. Kualitas Udara & Kesehatan",
-    "4. Prediksi Risiko"
+    "4. Prediksi Risiko",
+    "5. Data Warehouse"
 ])
 
 # ==============================================================================
@@ -239,27 +301,43 @@ with tab1:
             st.info("Kolom ENSO, IOD, atau periode tidak tersedia pada data terfilter.")
 
     with rain_col:
-        st.subheader("Curah hujan dan jumlah hotspot per provinsi")
+        climate_metrics = {
+            "Curah hujan": ("curah_hujan", "Curah hujan rata-rata (mm)"),
+            "Suhu rata-rata": ("suhu_rata2", "Suhu rata-rata (°C)"),
+            "Kelembapan rata-rata": ("kelembapan_rata2", "Kelembapan rata-rata (%)"),
+            "Nilai DMI": ("dmi_value", "Nilai DMI"),
+        }
+        selected_climate_metric = st.selectbox(
+            "Pilih indikator iklim untuk dibandingkan dengan hotspot",
+            options=list(climate_metrics),
+            key="tab1_climate_metric",
+        )
+        climate_column, climate_label = climate_metrics[selected_climate_metric]
+        st.subheader(f"{selected_climate_metric} dan jumlah hotspot per provinsi")
         hotspot_col = "jumlah_hotspot" if "jumlah_hotspot" in df_prov_filt.columns else (
             "hotspots_snpp" if "hotspots_snpp" in df_prov_filt.columns else None
         )
-        scatter_cols = {"provinsi_id", "status_enso", "curah_hujan"}
+        scatter_cols = {"provinsi_id", "status_enso", climate_column}
         if scatter_cols.issubset(df_prov_filt.columns) and hotspot_col:
             scatter_summary = df_prov_filt.groupby(
                 ["provinsi_id", "status_enso"], as_index=False
             ).agg(
-                curah_hujan=("curah_hujan", "mean"),
+                nilai_iklim=(climate_column, "mean"),
                 total_hotspot=(hotspot_col, "sum"),
             )
             fig_rain = px.scatter(
-                scatter_summary, x="curah_hujan", y="total_hotspot",
+                scatter_summary, x="nilai_iklim", y="total_hotspot",
                 color="status_enso", hover_name="provinsi_id",
-                hover_data={"provinsi_id": True, "total_hotspot": True},
+                hover_data={
+                    "provinsi_id": True,
+                    "total_hotspot": True,
+                    "nilai_iklim": ":.2f",
+                },
                 color_discrete_map={
                     "El Nino": ALERT_RED, "Netral": NEUTRAL_GRAY, "La Nina": ACCENT_GREEN
                 },
                 labels={
-                    "curah_hujan": "Curah hujan rata-rata",
+                    "nilai_iklim": climate_label,
                     "total_hotspot": "Jumlah hotspot",
                     "status_enso": "Fase ENSO",
                     "provinsi_id": "Provinsi",
@@ -271,15 +349,15 @@ with tab1:
                 height=380, margin=dict(l=10, r=10, t=30, b=10),
             )
             st.plotly_chart(fig_rain, use_container_width=True)
-            show_visual_guide("curah hujan dan hotspot", [
+            show_visual_guide(f"{selected_climate_metric.lower()} dan hotspot", [
                 ("Setiap titik", "Satu provinsi pada satu fase ENSO."),
-                ("Sumbu X", "Rata-rata curah hujan; posisi lebih ke kanan menunjukkan curah hujan lebih tinggi."),
+                ("Sumbu X", f"{climate_label}; posisi lebih ke kanan menunjukkan nilai {selected_climate_metric.lower()} lebih tinggi."),
                 ("Sumbu Y", "Jumlah hotspot yang tercatat; posisi lebih tinggi menunjukkan lebih banyak deteksi."),
                 ("Warna", "Menunjukkan fase ENSO."),
                 ("Detail saat diarahkan", "Menampilkan nama provinsi dan jumlah hotspot."),
             ])
         else:
-            st.info("Kolom provinsi, ENSO, curah hujan, atau hotspot tidak tersedia pada data terfilter.")
+            st.info("Kolom provinsi, ENSO, indikator iklim, atau hotspot tidak tersedia pada data terfilter.")
 
 # ==============================================================================
 # TAB 2: KERENTANAN LAHAN GAMBUT (KHG)
@@ -292,12 +370,22 @@ def filter_tab2_data(data):
         filtered = filtered[filtered["provinsi_id"] == selected_prov]
     if selected_enso != "Semua Fase":
         filtered = filtered[filtered["status_enso"] == selected_enso]
+    if selected_iod_tab2 != "Semua Fase IOD" and "status_iod" in filtered.columns:
+        filtered = filtered[filtered["status_iod"] == selected_iod_tab2]
     return filtered
 
 
 with tab2:
+    iod_options = ["Semua Fase IOD"] + sorted(
+        df_gambut["status_iod"].dropna().unique().tolist()
+    )
+    selected_iod_tab2 = st.selectbox(
+        "Fase IOD",
+        iod_options,
+        help="Filter tambahan untuk membandingkan hotspot pada fase Indian Ocean Dipole.",
+    )
     st.caption(
-        "Seluruh visualisasi tab ini mengikuti filter rentang tahun, provinsi, dan fase ENSO."
+        "Seluruh visualisasi tab ini mengikuti filter rentang tahun, provinsi, fase ENSO, dan fase IOD."
     )
     if selected_enso != "Semua Fase" and tahun_range[1] >= 2026:
         st.caption(
@@ -312,8 +400,11 @@ with tab2:
     pct_peat = (total_peat / total_all * 100) if total_all > 0 else 0
     df_top_khg_filt = filter_tab2_data(df_top_khg)
     top_khg_summary = (
-        df_top_khg_filt.groupby("kode_khg", as_index=False)["jumlah_hotspot"]
-        .sum()
+        df_top_khg_filt.groupby("kode_khg", as_index=False)
+        .agg(
+            jumlah_hotspot=("jumlah_hotspot", "sum"),
+            total_frp=("total_frp", "sum"),
+        )
         .sort_values("jumlah_hotspot", ascending=False)
     )
 
@@ -357,23 +448,41 @@ with tab2:
         ])
 
     with c_g2:
-        st.subheader("10 wilayah KHG dengan jumlah hotspot tertinggi")
+        rank_metric = st.selectbox(
+            "Urutkan 10 wilayah KHG berdasarkan",
+            options=["Jumlah hotspot", "Total FRP"],
+            key="tab2_khg_rank_metric",
+        )
+        rank_column = (
+            "jumlah_hotspot" if rank_metric == "Jumlah hotspot" else "total_frp"
+        )
+        rank_label = (
+            "Jumlah hotspot" if rank_column == "jumlah_hotspot"
+            else "Total FRP dari seluruh observasi (MW)"
+        )
+        st.subheader(f"10 wilayah KHG dengan {rank_metric.lower()} tertinggi")
         if not top_khg_summary.empty:
+            top_khg_ranked = top_khg_summary.nlargest(10, rank_column)
             fig_khg = px.bar(
-                top_khg_summary.head(10).sort_values("jumlah_hotspot", ascending=True),
-                x="jumlah_hotspot", y="kode_khg", orientation="h",
+                top_khg_ranked.sort_values(rank_column, ascending=True),
+                x=rank_column, y="kode_khg", orientation="h",
                 color_discrete_sequence=[ALERT_RED],
-                labels={"jumlah_hotspot": "Jumlah hotspot", "kode_khg": "Kode KHG"},
+                labels={rank_column: rank_label, "kode_khg": "Kode KHG"},
                 template="plotly_dark"
             )
             fig_khg.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", height=380, margin=dict(l=10, r=10, t=30, b=10))
             st.plotly_chart(fig_khg, use_container_width=True)
+            if rank_column == "total_frp":
+                st.caption(
+                    "Total FRP adalah penjumlahan nilai FRP dari observasi pada KHG; "
+                    "bukan luas area terbakar atau daya satu kejadian."
+                )
         else:
             st.info("Tidak ada data wilayah KHG untuk kombinasi filter yang dipilih.")
         show_visual_guide("peringkat wilayah gambut", [
             ("Kode wilayah", "Identitas wilayah gambut pada peta KHG."),
-            ("Panjang batang", "Jumlah hotspot pada wilayah tersebut; batang lebih panjang menunjukkan lebih banyak deteksi."),
-            ("Catatan", "Jumlah hotspot tidak secara langsung menunjukkan luas area terbakar."),
+            ("Panjang batang", f"{rank_label}; batang lebih panjang menunjukkan nilai {rank_metric.lower()} lebih besar."),
+            ("Catatan", "Jumlah hotspot dan FRP tidak secara langsung menunjukkan luas area terbakar."),
         ])
 
     st.markdown("---")
@@ -673,15 +782,82 @@ with tab3:
         else:
             st.info("Tidak ada data untuk membandingkan kelompok asap pada filter yang dipilih.")
 
+    st.subheader("Kualitas udara menurut kategori dan tipe wilayah")
+    ispu_groupings = {
+        "Kategori ISPU": "ispu_category",
+        "Tier risiko kesehatan": "respiratory_health_risk_tier",
+        "Tipe wilayah": "region_type",
+    }
+    selected_ispu_group = st.selectbox(
+        "Kelompokkan pengamatan berdasarkan",
+        options=list(ispu_groupings),
+        key="tab3_ispu_grouping",
+    )
+    group_column = ispu_groupings[selected_ispu_group]
+    if not df_ispu_filt.empty:
+        ispu_group_summary = (
+            df_ispu_filt.groupby(group_column, as_index=False, dropna=False)
+            .agg(
+                jumlah_pengamatan=("tanggal", "size"),
+                rata_rata_pm25=("pm25_concentration_ugm3", "mean"),
+                rata_rata_skor_ispa=("projected_ispa_clinic_burden_score", "mean"),
+                persentase_indikasi_asap=("wildfire_smoke_plume_flag", "mean"),
+            )
+        )
+        ispu_group_summary["persentase_indikasi_asap"] *= 100
+        ispu_group_summary = ispu_group_summary.sort_values(
+            "rata_rata_pm25", ascending=True
+        )
+        fig_ispu_group = px.bar(
+            ispu_group_summary,
+            x="rata_rata_pm25",
+            y=group_column,
+            orientation="h",
+            color_discrete_sequence=[ACCENT_GREEN],
+            labels={
+                "rata_rata_pm25": "Rata-rata PM2.5 (µg/m³)",
+                group_column: selected_ispu_group,
+            },
+        )
+        fig_ispu_group.update_layout(
+            height=max(350, 45 * len(ispu_group_summary) + 100),
+            margin=dict(l=10, r=10, t=30, b=10),
+        )
+        st.plotly_chart(fig_ispu_group, use_container_width=True)
+        ispu_group_table = ispu_group_summary.rename(columns={
+            group_column: selected_ispu_group,
+            "jumlah_pengamatan": "Jumlah pengamatan",
+            "rata_rata_pm25": "Rata-rata PM2.5 (µg/m³)",
+            "rata_rata_skor_ispa": "Rata-rata skor ISPA (0–10)",
+            "persentase_indikasi_asap": "Pengamatan terindikasi asap (%)",
+        })
+        ispu_group_table["Rata-rata PM2.5 (µg/m³)"] = ispu_group_table[
+            "Rata-rata PM2.5 (µg/m³)"
+        ].round(1)
+        ispu_group_table["Rata-rata skor ISPA (0–10)"] = ispu_group_table[
+            "Rata-rata skor ISPA (0–10)"
+        ].round(2)
+        ispu_group_table["Pengamatan terindikasi asap (%)"] = ispu_group_table[
+            "Pengamatan terindikasi asap (%)"
+        ].round(1)
+        st.dataframe(ispu_group_table, use_container_width=True, hide_index=True)
+        st.caption(
+            "Grafik membandingkan rata-rata PM2.5; tabel menampilkan jumlah pengamatan, "
+            "skor ISPA estimasi, dan persentase pengamatan berindikasi asap. "
+            "Jumlah pengamatan bukan jumlah hari unik atau jumlah pasien."
+        )
+    else:
+        st.info("Tidak ada data untuk kelompok kualitas udara pada filter yang dipilih.")
+
 # ==============================================================================
 # TAB 4: PERINGATAN DINI & FEATURE IMPORTANCE (RANDOM FOREST)
 # ==============================================================================
 with tab4:
-    st.subheader("Prediksi risiko karhutla harian")
+    st.subheader(f"Proyeksi risiko karhutla harian untuk {prediction_year}")
     p1, p2 = st.columns([1, 1.4])
 
     with p1:
-        st.markdown("**Kepentingan fitur pada model prediksi**")
+        st.markdown("**Kepentingan fitur pada model sumber**")
         df_fi_plot = df_fi.copy()
         df_fi_plot["fitur"] = (
             df_fi_plot["fitur"].astype(str).str.replace("_", " ", regex=False).str.capitalize()
@@ -695,21 +871,19 @@ with tab4:
         )
         fig_fi.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", height=380, margin=dict(l=10, r=10, t=20, b=10))
         st.plotly_chart(fig_fi, use_container_width=True)
-        show_visual_guide("feature importance model prediksi", [
-            ("Fitur", "Variabel cuaca atau kondisi yang digunakan model untuk menghasilkan prediksi."),
-            ("Panjang batang", "Nilai feature importance; semakin tinggi nilainya, semakin besar kontribusi relatif fitur pada model."),
-            ("Catatan", "Feature importance tidak menunjukkan bahwa fitur tersebut menyebabkan kebakaran."),
+        st.caption(
+            "Grafik ini menjelaskan model yang menghasilkan probabilitas historis; "
+            "proyeksi 2027 di sebelah kanan merata-ratakan hasil historis tersebut."
+        )
+        show_visual_guide("feature importance model sumber", [
+            ("Fitur", "Variabel yang digunakan model sumber untuk menghasilkan probabilitas historis."),
+            ("Panjang batang", "Nilai feature importance; semakin tinggi nilainya, semakin besar kontribusi relatif fitur pada model sumber."),
+            ("Catatan", "Grafik ini tidak berarti model dijalankan memakai data cuaca aktual tahun 2027, dan tidak menunjukkan sebab-akibat."),
         ])
 
     with p2:
-        st.markdown("**Wilayah yang kemungkinan terdampak karhutla**")
-        df_alert = df_pred.copy()
-        if "tanggal" in df_alert.columns:
-            df_alert["tanggal"] = pd.to_datetime(df_alert["tanggal"], errors="coerce")
-            df_alert = df_alert[
-                (df_alert["tanggal"].dt.year >= tahun_range[0])
-                & (df_alert["tanggal"].dt.year <= tahun_range[1])
-            ]
+        st.markdown(f"**Wilayah yang diproyeksikan berisiko pada {prediction_year}**")
+        df_alert = df_pred_projection.copy()
         if selected_prov != "Semua Provinsi":
             if "provinsi_id" in df_alert.columns:
                 df_alert = df_alert[df_alert["provinsi_id"] == selected_prov]
@@ -733,16 +907,16 @@ with tab4:
         )
         alert_prob = alert_prob.dropna()
         alert_kpi1, alert_kpi2, alert_kpi3 = st.columns(3)
-        alert_kpi1.metric("Jumlah peringatan risiko tinggi", f"{len(df_alert):,}")
+        alert_kpi1.metric("Hari-provinsi diproyeksikan berisiko tinggi", f"{len(df_alert):,}")
         alert_kpi2.metric(
-            "Rata-rata peluang risiko pada daftar",
+            "Rata-rata probabilitas proyeksi",
             f"{alert_prob.mean():.1%}" if not alert_prob.empty else "N/A",
         )
         affected_regions = (
             df_alert["provinsi_id"].nunique()
             if "provinsi_id" in df_alert.columns else 0
         )
-        alert_kpi3.metric("Provinsi berisiko", f"{affected_regions:,}")
+        alert_kpi3.metric("Provinsi dengan proyeksi risiko tinggi", f"{affected_regions:,}")
 
         if "tanggal" in df_alert.columns:
             month_names = {
@@ -761,7 +935,7 @@ with tab4:
             c for c in [
                 "provinsi_id", "tahun", "kuartal", "bulan", "hari",
                 "curah_hujan", "suhu_maks", "hotspots_snpp", "oni_anom",
-                "probabilitas_karhutla", "prediksi_status",
+                "probabilitas_karhutla", "status_prediksi",
             ] if c in df_alert.columns
         ]
         alert_table = df_alert[alert_columns].copy().rename(columns={
@@ -770,27 +944,193 @@ with tab4:
             "kuartal": "Kuartal",
             "bulan": "Bulan",
             "hari": "Hari",
-            "curah_hujan": "Curah hujan",
-            "suhu_maks": "Suhu maksimum (°C)",
-            "probabilitas_karhutla": "Probabilitas prediksi risiko (%)",
-            "hotspots_snpp": "Hotspot terdeteksi",
-            "oni_anom": "Anomali ONI (°C)",
+            "curah_hujan": "Baseline curah hujan historis (mm)",
+            "suhu_maks": "Baseline suhu maksimum historis (°C)",
+            "probabilitas_karhutla": "Probabilitas proyeksi risiko (%)",
+            "hotspots_snpp": "Baseline hotspot historis",
+            "oni_anom": "Baseline anomali ONI historis (°C)",
+            "status_prediksi": "prediksi_status",
         })
-        if "Probabilitas prediksi risiko (%)" in alert_table.columns:
-            alert_table["Probabilitas prediksi risiko (%)"] = (
-                pd.to_numeric(alert_table["Probabilitas prediksi risiko (%)"], errors="coerce") * 100
+        if "Probabilitas proyeksi risiko (%)" in alert_table.columns:
+            alert_table["Probabilitas proyeksi risiko (%)"] = (
+                pd.to_numeric(alert_table["Probabilitas proyeksi risiko (%)"], errors="coerce") * 100
             ).round(1)
         st.dataframe(alert_table.head(100), use_container_width=True, height=380)
         st.caption(
-            "Tabel menampilkan hingga 100 prediksi dengan probabilitas tertinggi. "
-            "Suhu maksimum diambil dari data iklim harian untuk tanggal dan provinsi yang sama."
+            f"Tabel menampilkan hingga 100 proyeksi risiko tertinggi. Nilai baseline "
+            f"merupakan rata-rata historis {min(prediction_history_years)}–"
+            f"{max(prediction_history_years)} untuk provinsi dan tanggal kalender "
+            "yang sama; bukan pengamatan atau prakiraan cuaca aktual tahun 2027."
         )
         show_visual_guide("ringkasan dan daftar peringatan", [
-            ("prediksi_status", "Rawan Tinggi jika probabilitas prediksi minimal 50%; selain itu Normal. Ini adalah estimasi, bukan kepastian kejadian."),
-            ("Provinsi berisiko", "Jumlah provinsi unik yang memiliki setidaknya satu prediksi berstatus Rawan Tinggi pada filter aktif."),
-            ("Probabilitas prediksi", "Estimasi model untuk setiap baris; probabilitas 60% bukan kepastian bahwa kebakaran akan terjadi."),
-            ("Suhu maksimum", "Suhu maksimum harian (°C) dari data iklim pada tanggal dan provinsi yang sama; penambahan kolom ini tidak mengubah probabilitas prediksi."),
-            ("Hotspot terdeteksi", "Jumlah deteksi panas satelit pada tanggal dan wilayah tersebut."),
-            ("Curah hujan", "Akumulasi hujan tercatat; interpretasikan bersama variabel lain, bukan sebagai faktor tunggal."),
-            ("Anomali ONI", "Penyimpangan suhu permukaan laut Pasifik dari kondisi normal."),
+            ("prediksi_status", "Rawan Tinggi jika probabilitas proyeksi minimal 50%; selain itu Normal. Status ini bukan kepastian kejadian."),
+            ("Provinsi dengan risiko tinggi", "Jumlah provinsi unik yang memiliki setidaknya satu hari berstatus Rawan Tinggi pada filter aktif."),
+            ("Probabilitas proyeksi", "Rata-rata probabilitas historis pada tanggal kalender dan provinsi yang sama; bukan hasil prediksi cuaca aktual 2027."),
+            ("Baseline suhu maksimum", "Rata-rata suhu maksimum historis pada tanggal kalender yang sama; bukan prakiraan suhu untuk 2027."),
+            ("Baseline hotspot", "Rata-rata hotspot historis pada tanggal kalender yang sama; bukan jumlah hotspot yang akan terjadi pada 2027."),
+            ("Baseline curah hujan", "Rata-rata curah hujan historis pada tanggal kalender yang sama; bukan prakiraan hujan 2027."),
+            ("Baseline anomali ONI", "Rata-rata historis pada tanggal kalender yang sama; kondisi ONI 2027 dapat berbeda."),
         ])
+
+# ==============================================================================
+# TAB 5: DATA WAREHOUSE & DATA MART
+# ==============================================================================
+with tab5:
+    st.subheader("Alur data dashboard")
+    st.caption(
+        "Diagram ini menunjukkan alur konseptual data. Dashboard membaca data mart "
+        "Parquet yang sudah disiapkan; proses pembersihan sumber tidak dijalankan di tab ini."
+    )
+
+    flow_cols = st.columns(4)
+    flow_stages = [
+        (
+            "1. Sumber data",
+            "Hotspot satelit\nIklim dan cuaca\nKualitas udara\nHasil prediksi",
+        ),
+        (
+            "2. Integrasi & olah",
+            "Pembersihan data\nPenyamaan waktu/wilayah\nAgregasi dan penggabungan",
+        ),
+        (
+            "3. Data mart",
+            "Tabel Parquet terpisah\nmenurut topik dan\nkebutuhan analisis",
+        ),
+        (
+            "4. Dashboard",
+            "Tab 1: hotspot & iklim\nTab 2: gambut\nTab 3: udara & kesehatan\nTab 4: prediksi",
+        ),
+    ]
+    for column, (title, description) in zip(flow_cols, flow_stages):
+        with column:
+            st.markdown(f"**{title}**")
+            st.info(description)
+
+    st.info(
+        "Pada proyek ini, file di bawah adalah data mart/lapisan penyajian analitik. "
+        "Tab ini memperlihatkan katalog dan contoh datanya, bukan isi database "
+        "warehouse relasional."
+    )
+
+    warehouse_tables = {
+        "mart_provinsi_bulanan.parquet": df_prov.drop(
+            columns=["periode"], errors="ignore"
+        ),
+        "mart_gambut_bulanan.parquet": df_gambut.drop(
+            columns=["periode"], errors="ignore"
+        ),
+        "mart_top_khg.parquet": df_top_khg,
+        "mart_peta_hotspot_sample.parquet": df_peta,
+        "mart_frp_sample.parquet": df_frp_sample,
+        "mart_ispu_kesehatan.parquet": df_ispu,
+        "mart_prediksi_karhutla.parquet": df_pred,
+        "mart_feature_importance.parquet": df_fi,
+    }
+    warehouse_details = {
+        "mart_provinsi_bulanan.parquet": (
+            "Ringkasan hotspot, iklim, dan provinsi",
+            "Satu baris per provinsi per bulan",
+            "Tab 1 — Hotspot & Iklim",
+        ),
+        "mart_gambut_bulanan.parquet": (
+            "Tren hotspot menurut kategori gambut",
+            "Satu baris per tahun-bulan-provinsi, fase ENSO/IOD, dan tipe lahan",
+            "Tab 2 — Hotspot di Lahan Gambut",
+        ),
+        "mart_top_khg.parquet": (
+            "Hotspot pada Kesatuan Hidrologis Gambut",
+            "Satu baris per tahun-bulan-provinsi-KHG beserta fase ENSO/IOD",
+            "Tab 2 — Hotspot di Lahan Gambut",
+        ),
+        "mart_peta_hotspot_sample.parquet": (
+            "Sampel lokasi hotspot untuk peta",
+            "Satu baris per titik hotspot sampel",
+            "Tab 2 — Hotspot di Lahan Gambut",
+        ),
+        "mart_frp_sample.parquet": (
+            "Sampel titik hotspot dengan nilai FRP",
+            "Satu baris per observasi hotspot sampel",
+            "Tab 2 — Hotspot di Lahan Gambut",
+        ),
+        "mart_ispu_kesehatan.parquet": (
+            "Kualitas udara, indikasi asap, dan skor estimasi kesehatan",
+            "Satu baris per tanggal, provinsi, dan tipe wilayah",
+            "Tab 3 — Kualitas Udara & Kesehatan",
+        ),
+        "mart_prediksi_karhutla.parquet": (
+            "Probabilitas dan status prediksi risiko karhutla",
+            "Satu baris per tanggal dan provinsi",
+            "Tab 4 — Prediksi Risiko",
+        ),
+        "mart_feature_importance.parquet": (
+            "Nilai kepentingan fitur model prediksi",
+            "Satu baris per fitur",
+            "Tab 4 — Prediksi Risiko",
+        ),
+    }
+
+    st.subheader("Katalog data mart")
+    catalog_rows = []
+    for table_name, table_data in warehouse_tables.items():
+        purpose, grain, dashboard_tab = warehouse_details[table_name]
+        if "tanggal" in table_data.columns:
+            date_values = pd.to_datetime(table_data["tanggal"], errors="coerce").dropna()
+            coverage = (
+                f"{date_values.min():%Y-%m-%d} – {date_values.max():%Y-%m-%d}"
+                if not date_values.empty else "Tidak tersedia"
+            )
+        elif "tahun" in table_data.columns and not table_data.empty:
+            coverage = f"{table_data['tahun'].min()} – {table_data['tahun'].max()}"
+        else:
+            coverage = "Tidak berlaku"
+        catalog_rows.append({
+            "Nama data mart": table_name,
+            "Isi utama": purpose,
+            "Granularitas": grain,
+            "Cakupan": coverage,
+            "Digunakan di": dashboard_tab,
+            "Jumlah baris": f"{len(table_data):,}",
+        })
+    st.dataframe(
+        pd.DataFrame(catalog_rows),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    st.subheader("Struktur dan contoh isi data mart")
+    selected_mart = st.selectbox(
+        "Pilih data mart untuk diperiksa",
+        options=list(warehouse_tables),
+        format_func=lambda name: name.replace(".parquet", ""),
+    )
+    selected_data = warehouse_tables[selected_mart]
+    detail_cols = st.columns(3)
+    detail_cols[0].metric("Jumlah baris", f"{len(selected_data):,}")
+    detail_cols[1].metric("Jumlah kolom", f"{len(selected_data.columns):,}")
+    detail_cols[2].metric(
+        "Kolom dengan nilai kosong",
+        f"{int(selected_data.isna().any().sum()):,}",
+    )
+
+    schema = pd.DataFrame({
+        "Nama kolom": selected_data.columns,
+        "Tipe data": [str(dtype) for dtype in selected_data.dtypes],
+        "Nilai terisi": [
+            f"{selected_data[column].notna().sum():,}"
+            for column in selected_data.columns
+        ],
+    })
+    with st.expander("Lihat struktur kolom"):
+        st.dataframe(schema, use_container_width=True, hide_index=True)
+
+    st.markdown("**Pratinjau data (maksimal 20 baris pertama)**")
+    st.dataframe(
+        selected_data.head(20),
+        use_container_width=True,
+        hide_index=True,
+        height=420,
+    )
+    st.caption(
+        "Pratinjau menampilkan isi data mart tanpa filter dashboard. "
+        "Jumlah baris di katalog menunjukkan ukuran mart yang dimuat oleh aplikasi."
+    )
